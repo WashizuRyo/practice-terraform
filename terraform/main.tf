@@ -50,10 +50,6 @@ variable "ssh_public_key" {
 #   ephemeral   = true
 # }
 
-data "aws_ssm_parameter" "ubuntu" {
-  name = "/aws/service/canonical/ubuntu/server/noble/stable/current/arm64/hvm/ebs-gp3/ami-id"
-}
-
 resource "aws_vpc" "main" {
   cidr_block           = "10.42.0.0/16"
   enable_dns_support   = true
@@ -133,7 +129,8 @@ resource "aws_key_pair" "rails" {
 }
 
 resource "aws_instance" "rails" {
-  ami                         = data.aws_ssm_parameter.ubuntu.value
+  # Ubuntu Server 24.04 LTS (Noble), Arm64.
+  ami                         = "ami-05d02eb818f393198"
   instance_type               = "t4g.small"
   subnet_id                   = aws_subnet.public.id
   associate_public_ip_address = true
