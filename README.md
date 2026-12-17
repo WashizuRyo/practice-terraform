@@ -30,7 +30,7 @@ Terraform を使って AWS に学習用の環境を作り、`../rails-x` をデ�
 3. **Mac** から SSH トンネルを張る。ブラウザでユーザー登録、ログイン、投稿作成を行い、ページを再読み込みして投稿が表示されることを確認する。
 4. **Mac** で削除対象を確認してから `terraform -chdir=terraform destroy` を実行する。初回のテストデータは使い捨てとし、RDS の最終スナップショットは作成しない。
 
-GitHub Actions によるデプロイの自動化、メール送信、リアルタイム通信は次の段階で扱います。
+GitHub Actions では PR の Terraform を検証し、`main` へのマージ後は最終 plan を確認・承認してから apply します。利用前に [Terraform CI/CD の初期設定](.github/terraform-setup.md)を行ってください。メール送信とリアルタイム通信は次の段階で扱います。
 
 ## Terraform state 用の S3 バケット
 

@@ -1,0 +1,252 @@
+name: Terraform
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  TERRAFORM_VERSION: '1.14.9'
+  AWS_REGION: ap-northeast-1
+  TF_IN_AUTOMATION: 'true'
+  STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+
+jobs:
+  check:
+    name: Format and validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+      - name: Check app configuration
+        working-directory: terraform
+        run: |
+          terraform fmt -check -diff
+          terraform init -backend=false -input=false -lockfile=readonly
+          terraform validate -no-color
+
+  plan:
+    name: AWS plan
+    needs: check
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.user.login != 'dependabot[bot]') ||
+      (github.event_name != 'pull_request' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      changes: ${{ steps.plan.outputs.changes }}
+      attempt: ${{ steps.plan.outputs.attempt }}
+      expires: ${{ steps.plan.outputs.expires }}
+      key: ${{ steps.plan.outputs.key }}
+      checksum: ${{ steps.plan.outputs.checksum }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: ${{ vars.TF_PLAN_ROLE_ARN }}
+          allowed-account-ids: ${{ vars.TF_AWS_ACCOUNT_ID }}
+      - name: Generate private plan
+        id: plan
+        shell: bash
+        working-directory: terraform
+        env:
+          TF_VAR_aws_account_id: ${{ vars.TF_AWS_ACCOUNT_ID }}
+          TF_VAR_ssh_ipv4_cidr: ${{ vars.TF_SSH_IPV4_CIDR }}
+          TF_VAR_ssh_public_key: ${{ vars.TF_SSH_PUBLIC_KEY }}
+          TF_VAR_rds_admin_password: PlanOnly-Placeholder123
+        run: |
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          phase=final
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            phase=pr
+          fi
+          prefix="practice-terraform/ci-plans/$phase/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT"
+          created=$(date +%s)
+
+          save_failure() {
+            aws s3 cp "$1" "s3://$STATE_BUCKET/$prefix/error.txt" --only-show-errors
+            echo "Terraform failed. Private diagnostics: s3://$STATE_BUCKET/$prefix/error.txt" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+
+          terraform init -input=false -lockfile=readonly \
+            -backend-config="bucket=$STATE_BUCKET" > "$work/init.txt" 2>&1 ||
+            save_failure "$work/init.txt"
+
+          status=0
+          terraform plan -input=false -no-color -lock-timeout=5m -detailed-exitcode \
+            -out="$work/plan.tfplan" > "$work/plan.txt" 2>&1 || status=$?
+          if [[ "$status" != 0 && "$status" != 2 ]]; then
+            save_failure "$work/plan.txt"
+          fi
+
+          terraform show -json "$work/plan.tfplan" > "$work/plan.json" 2>"$work/show.txt" ||
+            save_failure "$work/show.txt"
+          terraform show -no-color "$work/plan.tfplan" > "$work/review.txt" 2>"$work/show.txt" ||
+            save_failure "$work/show.txt"
+          counts=$(jq -r '
+            [.resource_changes[]?.change.actions] as $actions |
+            [
+              ($actions | map(select(. == ["create"])) | length),
+              ($actions | map(select(. == ["update"])) | length),
+              ($actions | map(select(. == ["delete"])) | length),
+              ($actions | map(select(index("create") and index("delete"))) | length),
+              ([.output_changes[]?.actions | select(. != ["no-op"])] | length)
+            ] | @tsv
+          ' "$work/plan.json")
+          IFS=$'\t' read -r added updated deleted replaced outputs <<< "$counts"
+          review_version=$(aws s3api put-object --bucket "$STATE_BUCKET" --key "$prefix/plan.txt" \
+            --body "$work/review.txt" --query VersionId --output text)
+          if [[ -z "$review_version" || "$review_version" == None || "$review_version" == null ]]; then
+            echo "::error::The plan bucket must have versioning enabled."
+            exit 1
+          fi
+
+          {
+            echo "### Terraform plan"
+            echo
+            echo "Commit: $GITHUB_SHA · Run: $GITHUB_RUN_ID (attempt $GITHUB_RUN_ATTEMPT)"
+            echo
+            echo "Create: $added · Update: $updated · Delete: $deleted · Replace: $replaced · Output changes: $outputs"
+            if [[ "$status" == 0 ]]; then
+              echo "No changes."
+            fi
+            echo
+            echo "Private plan: s3://$STATE_BUCKET/$prefix/plan.txt"
+            echo
+            echo "S3 version: $review_version"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "$phase" == final && "$status" == 2 ]]; then
+            key="$prefix/plan.tfplan"
+            version=$(aws s3api put-object --bucket "$STATE_BUCKET" --key "$key" \
+              --body "$work/plan.tfplan" --query VersionId --output text)
+            if [[ -z "$version" || "$version" == None || "$version" == null ]]; then
+              echo "::error::The plan bucket must have versioning enabled."
+              exit 1
+            fi
+            checksum=$(sha256sum "$work/plan.tfplan" | cut -d ' ' -f 1)
+            {
+              echo "changes=true"
+              echo "attempt=$GITHUB_RUN_ATTEMPT"
+              echo "expires=$((created + 86400))"
+              echo "key=$key"
+              echo "checksum=$checksum"
+              echo "version=$version"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+  required:
+    name: Required Terraform checks
+    if: always() && github.event_name == 'pull_request'
+    needs: [check, plan]
+    runs-on: ubuntu-latest
+    permissions: {}
+    env:
+      CHECK_RESULT: ${{ needs.check.result }}
+      PLAN_RESULT: ${{ needs.plan.result }}
+      EXPECT_PLAN: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]' }}
+    steps:
+      - name: Require applicable checks
+        run: |
+          test "$CHECK_RESULT" = success
+          if [[ "$EXPECT_PLAN" == true ]]; then
+            test "$PLAN_RESULT" = success
+          else
+            test "$PLAN_RESULT" = skipped
+          fi
+
+  apply:
+    name: Apply approved plan
+    needs: plan
+    if: >-
+      github.event_name != 'pull_request' &&
+      github.ref == 'refs/heads/main' &&
+      needs.plan.outputs.changes == 'true'
+    runs-on: ubuntu-latest
+    environment: terraform-apply
+    concurrency:
+      group: practice-terraform-app-state-apply
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: ${{ vars.TF_APPLY_ROLE_ARN }}
+          allowed-account-ids: ${{ vars.TF_AWS_ACCOUNT_ID }}
+      - name: Verify and apply saved plan
+        shell: bash
+        working-directory: terraform
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN_ATTEMPT: ${{ needs.plan.outputs.attempt }}
+          PLAN_EXPIRY: ${{ needs.plan.outputs.expires }}
+          PLAN_KEY: ${{ needs.plan.outputs.key }}
+          PLAN_SHA256: ${{ needs.plan.outputs.checksum }}
+          PLAN_VERSION: ${{ needs.plan.outputs.version }}
+          TF_VAR_rds_admin_password: ${{ secrets.TF_RDS_ADMIN_PASSWORD }}
+        run: |
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          if [[ "$PLAN_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            echo "::error::Generate and approve a fresh plan by running the entire workflow."
+            exit 1
+          fi
+          : "${TF_VAR_rds_admin_password:?Set the terraform-apply environment secret}"
+          prefix="practice-terraform/ci-plans/apply/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT"
+
+          save_failure() {
+            aws s3 cp "$1" "s3://$STATE_BUCKET/$prefix/error.txt" --only-show-errors
+            echo "Terraform failed. Private diagnostics: s3://$STATE_BUCKET/$prefix/error.txt" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+
+          aws s3api get-object --bucket "$STATE_BUCKET" --key "$PLAN_KEY" \
+            --version-id "$PLAN_VERSION" "$work/plan.tfplan" > /dev/null
+          printf '%s  %s\n' "$PLAN_SHA256" "$work/plan.tfplan" | sha256sum --check --status
+          terraform init -input=false -lockfile=readonly \
+            -backend-config="bucket=$STATE_BUCKET" > "$work/init.txt" 2>&1 ||
+            save_failure "$work/init.txt"
+
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [[ "$latest" != "$GITHUB_SHA" || "$(date +%s)" -ge "$PLAN_EXPIRY" ]]; then
+            echo "::error::The plan expired or main advanced. Generate and approve a fresh plan."
+            exit 1
+          fi
+
+          terraform apply -input=false -no-color -lock-timeout=5m "$work/plan.tfplan" \
+            > "$work/apply.txt" 2>&1 || save_failure "$work/apply.txt"
+          echo "Applied approved Terraform plan for $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
