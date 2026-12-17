@@ -51,13 +51,6 @@ data "aws_ssm_parameter" "ubuntu" {
   name = "/aws/service/canonical/ubuntu/server/noble/stable/current/arm64/hvm/ebs-gp3/ami-id"
 }
 
-locals {
-  db_subnets = {
-    ap-northeast-1a = "10.42.11.0/24"
-    ap-northeast-1c = "10.42.12.0/24"
-  }
-}
-
 resource "aws_vpc" "main" {
   cidr_block           = "10.42.0.0/16"
   enable_dns_support   = true
@@ -71,7 +64,10 @@ resource "aws_subnet" "public" {
 }
 
 resource "aws_subnet" "database" {
-  for_each = local.db_subnets
+  for_each = {
+    ap-northeast-1a = "10.42.11.0/24"
+    ap-northeast-1c = "10.42.12.0/24"
+  }
 
   vpc_id            = aws_vpc.main.id
   availability_zone = each.key
