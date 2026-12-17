@@ -5,7 +5,7 @@ Terraform で AWS に学習用の環境を作り、`../rails-x` をデプロイ�
 | 項目 | 構成 |
 | --- | --- |
 | AWS | 東京リージョン（`ap-northeast-1`） |
-| EC2 | `t4g.small`（Arm、2 GiB）、Ubuntu 24.04、`gp3` 12 GiB、スワップ 1 GiB |
+| EC2 | `t4g.small`（Arm、2 GiB）、Ubuntu 24.04 の検証済み AMI、`gp3` 12 GiB、スワップ 1 GiB |
 | デプロイ | Mac で Arm64 イメージをビルドして ECR に push。EC2 は IAM ロールで pull し、Docker Compose で起動 |
 | 接続 | SSH は Mac の IPv4 アドレスのみに許可。Rails は EC2 上の `127.0.0.1:3000` に公開し、Mac から SSH トンネルで接続 |
 | RDS | EC2 の検証が終わるまで `terraform/main.tf` でコメントアウト |
@@ -61,6 +61,8 @@ ssh -N -L 3000:127.0.0.1:3000 "ubuntu@$ec2_ip"
 ```
 
 別のターミナルで `curl -i http://127.0.0.1:3000/up` を実行し、HTTP 200 を確認します。初期化ログは EC2 上の `/var/log/cloud-init-output.log` にあります。Rails のログは `sudo docker compose -p rails-x logs rails` を `/opt/rails-x` で実行すると確認できます。
+
+Ubuntu の AMI は `terraform/main.tf` の `aws_instance.rails.ami` に固定しています。更新するときは東京リージョンの Ubuntu 24.04 Arm64 イメージで `/up` を確認し、AMI ID の差分と `terraform plan` に出る EC2 の置換を確認します。
 
 ## 3. イメージを更新する
 
