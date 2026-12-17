@@ -2,7 +2,7 @@
 
 Terraform を使って AWS に学習用の環境を作り、`../rails-x` をデプロイする練習用リポジトリです。最初の目標は、手元のブラウザから Rails にアクセスし、PostgreSQL への読み書きを確認してから AWS リソースを削除することです。
 
-AWS リソースの構成は `main.tf` に定義しています。
+アプリの AWS リソースは `terraform/main.tf`、S3 バックエンドへの接続設定は `terraform/backend.tf`、state 用の S3 バケットは `terraform/bootstrap/main.tf` に定義しています。
 
 ## 初版の構成
 
@@ -15,7 +15,7 @@ AWS リソースの構成は `main.tf` に定義しています。
 | ブラウザからの接続 | 手元の Mac から SSH トンネルを張り、`localhost` 経由で Rails にアクセス |
 | ソースコード | `rails-x` のコミット `0d2d936` を `git archive` で取り出し、Mac で `linux/arm64` イメージをビルドして SSH で EC2 に転送 |
 | 認証情報 | RDS の管理者パスワードは手元の Mac の `.env` で管理。Rails 専用の DB ユーザーを作成し、接続情報と `SECRET_KEY_BASE` は権限を絞った EC2 上のファイルに設定。DB 接続には RDS の CA 証明書と `sslmode=verify-full` を使用 |
-| Terraform state | 手元の Mac に保存し、Git の追跡対象から外す |
+| Terraform state | 東京リージョンの専用 S3 バケットに保存。S3 のロックファイルで同時更新を防止 |
 
 ## RDS 管理者の認証
 
@@ -25,12 +25,70 @@ AWS リソースの構成は `main.tf` に定義しています。
 
 ## 初回の流れ
 
-1. **Mac** で AWS CLI の接続先アカウントを確認し、`.env` の設定を読み込む。`terraform plan` で作成対象を確認し、EC2、RDS、ストレージ、パブリック IPv4 の料金を見積もってから `terraform apply` を実行する。
+1. **Mac** で [state 用の S3 バケットを作成し、バックエンドを初期化する](#terraform-state-用の-s3-バケット)。`terraform -chdir=terraform plan` で作成対象を確認し、EC2、RDS、ストレージ、パブリック IPv4 の料金を見積もってから `terraform -chdir=terraform apply` を実行する。
 2. **Mac** で Docker イメージをビルドする。このとき gem のインストールとアセットのプリコンパイルを行う。**EC2** にイメージを転送し、DB の接続設定とマイグレーションを行ってからコンテナを起動する。
 3. **Mac** から SSH トンネルを張る。ブラウザでユーザー登録、ログイン、投稿作成を行い、ページを再読み込みして投稿が表示されることを確認する。
-4. **Mac** で削除対象を確認してから `terraform destroy` を実行する。初回のテストデータは使い捨てとし、RDS の最終スナップショットは作成しない。
+4. **Mac** で削除対象を確認してから `terraform -chdir=terraform destroy` を実行する。初回のテストデータは使い捨てとし、RDS の最終スナップショットは作成しない。
 
 GitHub Actions によるデプロイの自動化、メール送信、リアルタイム通信は次の段階で扱います。
+
+## Terraform state 用の S3 バケット
+
+アプリとバケット管理の state は、同じ S3 バケットに個別のキーで保存します。両方で S3 のロックファイルを有効にしています。
+
+| 構成 | S3 のキー |
+| --- | --- |
+| アプリ | `practice-terraform/terraform.tfstate` |
+| バケット管理 | `practice-terraform/bootstrap/terraform.tfstate` |
+
+### 新しいチェックアウトで初期化する
+
+リポジトリのルートで、両方の構成を既存バケットに接続します。
+
+```sh
+export TF_STATE_BUCKET='practice-terraform-state-d153f2f50708'
+terraform -chdir=terraform init -backend-config="bucket=$TF_STATE_BUCKET"
+terraform -chdir=terraform/bootstrap init -backend-config="bucket=$TF_STATE_BUCKET"
+```
+
+### 新しいバケットを作成する場合
+
+新規環境では、`terraform/bootstrap/` の S3 バックエンド設定を一時的に無効にし、ローカル state でバケットを作ります。作成先は EC2・RDS と同じ AWS アカウントの東京リージョンです。`.env` に `TF_VAR_aws_account_id` を設定し、`aws sts get-caller-identity` の `Account` と一致することを確認します。`TF_STATE_BUCKET` には利用可能な一意のバケット名を指定します。
+
+```sh
+aws sts get-caller-identity --region ap-northeast-1
+export TF_STATE_BUCKET='practice-terraform-state-replace-me'
+(
+  set -e
+  . ./.env
+  test ! -e terraform/bootstrap/backend.tf.disabled
+  mv terraform/bootstrap/backend.tf terraform/bootstrap/backend.tf.disabled
+  trap 'mv terraform/bootstrap/backend.tf.disabled terraform/bootstrap/backend.tf' EXIT
+  terraform -chdir=terraform/bootstrap init
+  terraform -chdir=terraform/bootstrap apply -var="bucket_name=$TF_STATE_BUCKET"
+)
+```
+
+この構成はバケットのパブリックアクセスをすべてブロックし、SSE-S3 暗号化とバージョニングを設定します。`terraform -chdir=terraform destroy` でアプリを削除した後も、バケットは保持されます。
+
+バージョニングを初めて有効にしてから 15 分待ち、同じターミナルでバケット管理の state を移行します。表示された移行先を確認してコピーを承認します。[S3 バージョニング](https://docs.aws.amazon.com/AmazonS3/latest/userguide/manage-versioning-examples.html)
+
+```sh
+terraform -chdir=terraform/bootstrap init -migrate-state -backend-config="bucket=$TF_STATE_BUCKET"
+terraform -chdir=terraform/bootstrap state list
+```
+
+アプリ側にローカル state がある場合は下記の切り替え手順を使います。新規のアプリ構成は `terraform -chdir=terraform init -backend-config="bucket=$TF_STATE_BUCKET"` で初期化します。
+
+### ローカル state から切り替える
+
+アプリのローカル state から切り替える場合は、`terraform/terraform.tfstate` に移行元があることを確認してから初期化します。
+
+```sh
+terraform -chdir=terraform init -migrate-state -backend-config="bucket=$TF_STATE_BUCKET"
+```
+
+移行元の管理対象と出力が 0 件の場合、Terraform はコピーを省略するため、初期化直後は S3 に state オブジェクトが存在しないことがあります。管理対象がある場合は、表示された移行先を確認してからコピーを承認し、`terraform -chdir=terraform state list` で移行前と同じリソースが表示されることを確認します。S3 上の state のキーは `practice-terraform/terraform.tfstate` です。[Terraform の移行処理](https://github.com/hashicorp/terraform/blob/main/internal/command/meta_backend_migrate.go#L265-L269)
 
 ## 作成計画の確認
 
@@ -45,8 +103,7 @@ aws sts get-caller-identity --region ap-northeast-1
   ssh_public_key=$(cat ~/.ssh/id_ed25519.pub)
   export TF_VAR_ssh_ipv4_cidr="${ssh_ipv4}/32"
   export TF_VAR_ssh_public_key="$ssh_public_key"
-  terraform init
-  terraform plan -input=false
+  terraform -chdir=terraform plan -input=false
 )
 ```
 
@@ -71,7 +128,7 @@ Mac で Docker を起動して、リポジトリのルートから実行しま�
 EC2 では `sudo apt-get install -y docker.io` で Docker を用意します。Mac からイメージを転送します。
 
 ```sh
-ec2_ip=$(terraform output -raw ec2_public_ip)
+ec2_ip=$(terraform -chdir=terraform output -raw ec2_public_ip)
 docker image save rails-x:0d2d936-container | gzip -1 | \
   ssh "ubuntu@$ec2_ip" 'sudo docker image load'
 ```
