@@ -1,0 +1,19 @@
+services:
+  rails:
+    image: ${RAILS_IMAGE:?Set RAILS_IMAGE to the ECR image reference by digest}
+    init: true
+    restart: unless-stopped
+    env_file: ./rails.env
+    ports:
+      - "127.0.0.1:3000:3000"
+    healthcheck:
+      test:
+        - CMD
+        - ruby
+        - -rnet/http
+        - -e
+        - 'exit(Net::HTTP.get_response(URI("http://127.0.0.1:3000/up")).code == "200")'
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 15s
