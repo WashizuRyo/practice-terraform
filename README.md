@@ -1,150 +1,81 @@
 # practice-terraform
 
-Terraform を使って AWS に学習用の環境を作り、`../rails-x` をデプロイする練習用リポジトリです。最初の目標は、手元のブラウザから Rails にアクセスし、PostgreSQL への読み書きを確認してから AWS リソースを削除することです。
-
-アプリの AWS リソースは `terraform/main.tf`、S3 バックエンドへの接続設定は `terraform/backend.tf`、state 用の S3 バケットは `terraform/bootstrap/main.tf` に定義しています。
-
-## 初版の構成
+Terraform で AWS に学習用の環境を作り、`../rails-x` をデプロイするリポジトリです。今回は ECR から Rails イメージを取得して EC2 上で起動し、Mac から `/up` が HTTP 200 を返すことを確認します。
 
 | 項目 | 構成 |
 | --- | --- |
-| AWS | 個人の AWS アカウント、東京リージョン（`ap-northeast-1`） |
-| EC2 | `t4g.nano`（Arm、0.5 GiB）、Ubuntu 24.04、ルートボリュームは `gp3` 12 GiB。スワップを用意し、Docker コンテナ内で Ruby 3.4.1 と Puma を起動 |
-| RDS | PostgreSQL 16、`db.t4g.micro`、`gp3` 20 GiB、Single-AZ |
-| ネットワーク | 学習用 VPC を作成。EC2 はパブリックサブネットに置き、SSH の接続元を自分の IP に限定。RDS は非公開にし、2 つの AZ にまたがるプライベートサブネットを DB サブネットグループに指定。DB への接続元は EC2 に限定 |
-| ブラウザからの接続 | 手元の Mac から SSH トンネルを張り、`localhost` 経由で Rails にアクセス |
-| ソースコード | `rails-x` のコミット `0d2d936` を `git archive` で取り出し、Mac で `linux/arm64` イメージをビルドして SSH で EC2 に転送 |
-| 認証情報 | RDS の管理者パスワードは手元の Mac の `.env` で管理。Rails 専用の DB ユーザーを作成し、接続情報と `SECRET_KEY_BASE` は権限を絞った EC2 上のファイルに設定。DB 接続には RDS の CA 証明書と `sslmode=verify-full` を使用 |
-| Terraform state | 東京リージョンの専用 S3 バケットに保存。S3 のロックファイルで同時更新を防止 |
+| AWS | 東京リージョン（`ap-northeast-1`） |
+| EC2 | `t4g.small`（Arm、2 GiB）、Ubuntu 24.04、`gp3` 12 GiB、スワップ 1 GiB |
+| デプロイ | Mac で Arm64 イメージをビルドして ECR に push。EC2 は IAM ロールで pull し、Docker Compose で起動 |
+| 接続 | SSH は Mac の IPv4 アドレスのみに許可。Rails は EC2 上の `127.0.0.1:3000` に公開し、Mac から SSH トンネルで接続 |
+| RDS | EC2 の検証が終わるまで `terraform/main.tf` でコメントアウト |
 
-## RDS 管理者の認証
+## Terraform の初期化
 
-初版では Secrets Manager を使わず、手元の `.env` を Git の追跡対象から外します。`.env` から読み込んだ管理者パスワードを一時変数（`ephemeral`）として渡し、RDS の書き込み専用引数 `password_wo` に設定します。これには Terraform 1.11 以降が必要で、パスワードは plan や state に保存されません。 [Terraform の書き込み専用引数](https://developer.hashicorp.com/terraform/language/manage-sensitive-data/write-only)
-
-将来は RDS 管理者のログインを IAM DB 認証に移行する方針です。OIDC は AWS の一時認証情報を取得するために使い、その認証情報で RDS 接続用の短命トークンを発行します。 [AWS の OIDC 認証](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRoleWithWebIdentity.html)・[RDS の IAM DB 認証](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/UsingWithRDS.IAMDBAuth.html)
-
-## 初回の流れ
-
-1. **Mac** で [state 用の S3 バケットを作成し、バックエンドを初期化する](#terraform-state-用の-s3-バケット)。`terraform -chdir=terraform plan` で作成対象を確認し、EC2、RDS、ストレージ、パブリック IPv4 の料金を見積もってから `terraform -chdir=terraform apply` を実行する。
-2. **Mac** で Docker イメージをビルドする。このとき gem のインストールとアセットのプリコンパイルを行う。**EC2** にイメージを転送し、DB の接続設定とマイグレーションを行ってからコンテナを起動する。
-3. **Mac** から SSH トンネルを張る。ブラウザでユーザー登録、ログイン、投稿作成を行い、ページを再読み込みして投稿が表示されることを確認する。
-4. **Mac** で削除対象を確認してから `terraform -chdir=terraform destroy` を実行する。初回のテストデータは使い捨てとし、RDS の最終スナップショットは作成しない。
-
-GitHub Actions では PR の Terraform を検証し、`main` へのマージ後は最終 plan を確認・承認してから apply します。利用前に [Terraform CI/CD の初期設定](.github/terraform-setup.md)を行ってください。メール送信とリアルタイム通信は次の段階で扱います。
-
-## Terraform state 用の S3 バケット
-
-アプリとバケット管理の state は、同じ S3 バケットに個別のキーで保存します。両方で S3 のロックファイルを有効にしています。
-
-| 構成 | S3 のキー |
-| --- | --- |
-| アプリ | `practice-terraform/terraform.tfstate` |
-| バケット管理 | `practice-terraform/bootstrap/terraform.tfstate` |
-
-### 新しいチェックアウトで初期化する
-
-リポジトリのルートで、両方の構成を既存バケットに接続します。
+リポジトリのルートで実行します。
 
 ```sh
-export TF_STATE_BUCKET='practice-terraform-state-d153f2f50708'
-terraform -chdir=terraform init -backend-config="bucket=$TF_STATE_BUCKET"
-terraform -chdir=terraform/bootstrap init -backend-config="bucket=$TF_STATE_BUCKET"
+terraform -chdir=terraform init
 ```
 
-### 新しいバケットを作成する場合
+state は `terraform/terraform.tfstate` に保存します。このファイルとバックアップは `.gitignore` の対象です。以前のバックエンド設定がこのチェックアウトに残っている場合は、`terraform -chdir=terraform init -reconfigure` で現在のローカル設定を読み込みます。
 
-新規環境では、`terraform/bootstrap/` の S3 バックエンド設定を一時的に無効にし、ローカル state でバケットを作ります。作成先は EC2・RDS と同じ AWS アカウントの東京リージョンです。`.env` に `TF_VAR_aws_account_id` を設定し、`aws sts get-caller-identity` の `Account` と一致することを確認します。`TF_STATE_BUCKET` には利用可能な一意のバケット名を指定します。
+### Mac ごとの設定
+
+`terraform/local.auto.tfvars` に、デプロイ先の AWS アカウント ID、Mac の公開 IPv4、SSH 公開鍵を設定します。Terraform はこのファイルを自動で読み込みます。値は実際の環境に合わせて置き換えてください。
+
+```hcl
+aws_account_id = "123456789012"
+ssh_ipv4_cidr  = "203.0.113.10/32"
+ssh_public_key = "ssh-ed25519 AAAA..."
+```
+
+AWS アカウント ID は `aws sts get-caller-identity --query Account --output text` で照合できます。公開 IPv4 は `curl -fsS https://checkip.amazonaws.com` で確認し、末尾に `/32` を付けます。SSH 公開鍵には、使用する `.pub` ファイルの内容を指定します。この設定ファイルは `.gitignore` の対象です。Mac の公開 IP が変わったら `ssh_ipv4_cidr` を更新します。
+
+## 1. ECR を用意してイメージを公開する
+
+Mac で Docker を起動し、リポジトリのルートで実行します。イメージのダイジェストを引き継ぐため、以降は同じターミナルを使います。
 
 ```sh
-aws sts get-caller-identity --region ap-northeast-1
-export TF_STATE_BUCKET='practice-terraform-state-replace-me'
-(
-  set -e
-  . ./.env
-  test ! -e terraform/bootstrap/backend.tf.disabled
-  mv terraform/bootstrap/backend.tf terraform/bootstrap/backend.tf.disabled
-  trap 'mv terraform/bootstrap/backend.tf.disabled terraform/bootstrap/backend.tf' EXIT
-  terraform -chdir=terraform/bootstrap init
-  terraform -chdir=terraform/bootstrap apply -var="bucket_name=$TF_STATE_BUCKET"
-)
+rails_image_digest=$(./deploy/rails-x/publish-image.sh 0d2d936) &&
+  export TF_VAR_rails_image_digest="$rails_image_digest"
 ```
 
-この構成はバケットのパブリックアクセスをすべてブロックし、SSE-S3 暗号化とバージョニングを設定します。`terraform -chdir=terraform destroy` でアプリを削除した後も、バケットは保持されます。
+[`publish-image.sh`](deploy/rails-x/publish-image.sh) は初回だけ Terraform で ECR の作成計画を表示し、承認後にリポジトリを作ります。指定した Git コミットから Arm64 イメージをビルドして ECR に push し、起動に使うダイジェストを返します。同じタグが ECR にあれば、公開済みイメージを使います。
 
-バージョニングを初めて有効にしてから 15 分待ち、同じターミナルでバケット管理の state を移行します。表示された移行先を確認してコピーを承認します。[S3 バージョニング](https://docs.aws.amazon.com/AmazonS3/latest/userguide/manage-versioning-examples.html)
+スクリプトの第2引数でタグを指定できます。同じコミットを再ビルドして別のリリースにするなら、`./deploy/rails-x/publish-image.sh 0d2d936 0d2d936-v2` を使います。Terraform を mise 経由で使う場合は、スクリプトも `mise exec terraform@1.14.9 -- ./deploy/rails-x/publish-image.sh 0d2d936` のように実行します。
+
+## 2. EC2 を作り、Rails の起動を確認する
 
 ```sh
-terraform -chdir=terraform/bootstrap init -migrate-state -backend-config="bucket=$TF_STATE_BUCKET"
-terraform -chdir=terraform/bootstrap state list
+terraform -chdir=terraform plan
+terraform -chdir=terraform apply
 ```
 
-アプリ側にローカル state がある場合は下記の切り替え手順を使います。新規のアプリ構成は `terraform -chdir=terraform init -backend-config="bucket=$TF_STATE_BUCKET"` で初期化します。
-
-### ローカル state から切り替える
-
-アプリのローカル state から切り替える場合は、`terraform/terraform.tfstate` に移行元があることを確認してから初期化します。
-
-```sh
-terraform -chdir=terraform init -migrate-state -backend-config="bucket=$TF_STATE_BUCKET"
-```
-
-移行元の管理対象と出力が 0 件の場合、Terraform はコピーを省略するため、初期化直後は S3 に state オブジェクトが存在しないことがあります。管理対象がある場合は、表示された移行先を確認してからコピーを承認し、`terraform -chdir=terraform state list` で移行前と同じリソースが表示されることを確認します。S3 上の state のキーは `practice-terraform/terraform.tfstate` です。[Terraform の移行処理](https://github.com/hashicorp/terraform/blob/main/internal/command/meta_backend_migrate.go#L265-L269)
-
-## 作成計画の確認
-
-`.env` に `export TF_VAR_aws_account_id=<接続先のアカウントID>` と `export TF_VAR_rds_admin_password=<RDS管理者パスワード>` を設定し、ファイルの権限を `600` にします。SSH 公開鍵のパスは、Mac で使用する鍵に合わせます。
-
-```sh
-aws sts get-caller-identity --region ap-northeast-1
-(
-  set -e
-  . ./.env
-  ssh_ipv4=$(curl -fsS https://checkip.amazonaws.com)
-  ssh_public_key=$(cat ~/.ssh/id_ed25519.pub)
-  export TF_VAR_ssh_ipv4_cidr="${ssh_ipv4}/32"
-  export TF_VAR_ssh_public_key="$ssh_public_key"
-  terraform -chdir=terraform plan -input=false
-)
-```
-
-Mac で mise に入れた Terraform を使う場合は、`terraform` を `mise exec terraform@1.14.9 -- terraform` に置き換えます。
-
-## Docker イメージのビルドと転送
-
-Mac で Docker を起動して、リポジトリのルートから実行します。
-
-```sh
-(
-  set -e
-  set -o pipefail
-  context_dir=$(mktemp -d)
-  git -C ../rails-x archive 0d2d936 | tar -x -C "$context_dir"
-  cp deploy/rails-x/.dockerignore "$context_dir/.dockerignore"
-  docker buildx build --platform linux/arm64 --load \
-    --file deploy/rails-x/Dockerfile --tag rails-x:0d2d936-container "$context_dir"
-)
-```
-
-EC2 では `sudo apt-get install -y docker.io` で Docker を用意します。Mac からイメージを転送します。
+EC2 の初回起動時に `user_data` が [初期化スクリプト](deploy/rails-x/install-docker.sh)と[デプロイスクリプト](deploy/rails-x/deploy.sh)を実行します。デプロイスクリプトは ECR からダイジェストでイメージを取得し、[`compose.yml`](deploy/rails-x/compose.yml) で Rails を起動します。初回は EC2 上で `SECRET_KEY_BASE` を生成し、`/opt/rails-x/rails.env` に保存します。パッケージのインストールに時間がかかることがあるため、`cloud-init status --wait` で完了を待ちます。
 
 ```sh
 ec2_ip=$(terraform -chdir=terraform output -raw ec2_public_ip)
-docker image save rails-x:0d2d936-container | gzip -1 | \
-  ssh "ubuntu@$ec2_ip" 'sudo docker image load'
+ssh "ubuntu@$ec2_ip" 'sudo cloud-init status --wait'
+ssh -N -L 3000:127.0.0.1:3000 "ubuntu@$ec2_ip"
 ```
 
-EC2 上の `$HOME/.config/rails-x/docker.env` に `SECRET_KEY_BASE` と、Rails 専用ユーザーで接続する `DATABASE_URL` を設定します。権限は `600` にし、値を引用符で囲まず `名前=値` の形式で記述します。`DATABASE_URL` のクエリには `sslmode=verify-full&sslrootcert=/run/rails-x/rds-ca.pem` を指定し、RDS の CA バンドルを `$HOME/.config/rails-x/rds-ca.pem` に置きます。
+別のターミナルで `curl -i http://127.0.0.1:3000/up` を実行し、HTTP 200 を確認します。初期化ログは EC2 上の `/var/log/cloud-init-output.log` にあります。Rails のログは `sudo docker compose -p rails-x logs rails` を `/opt/rails-x` で実行すると確認できます。
+
+## 3. イメージを更新する
+
+公開スクリプトに新しいコミットやタグを指定し、新しいダイジェストを `TF_VAR_rails_image_digest` に設定します。既存の EC2 には同じデプロイスクリプトで反映できます。
 
 ```sh
-config_dir="$HOME/.config/rails-x"
-ca_mount="type=bind,src=$config_dir/rds-ca.pem,dst=/run/rails-x/rds-ca.pem,readonly"
-
-sudo docker run --rm --env-file "$config_dir/docker.env" --mount "$ca_mount" \
-  -e SCHEMA=/tmp/rails-x-schema.rb \
-  rails-x:0d2d936-container bundle _2.6.3_ exec rails db:migrate
-sudo docker run -d --name rails-x --restart unless-stopped --init \
-  --env-file "$config_dir/docker.env" --mount "$ca_mount" \
-  -p 127.0.0.1:3000:3000 rails-x:0d2d936-container
+repository_url=$(terraform -chdir=terraform output -raw ecr_repository_url)
+ec2_ip=$(terraform -chdir=terraform output -raw ec2_public_ip)
+ssh "ubuntu@$ec2_ip" "sudo /opt/rails-x/deploy.sh '$repository_url@$TF_VAR_rails_image_digest'"
 ```
 
-Mac で `ssh -N -L 3000:127.0.0.1:3000 "ubuntu@$ec2_ip"` を実行してから、ブラウザで `http://localhost:3000` を開きます。
+EC2 を作り直すときも同じリリースを使えるよう、次に Terraform を実行するときは同じ `TF_VAR_rails_image_digest` を渡します。
+
+## RDS の検証と練習環境の片付け
+
+今回は `/up` で Rails の起動を確認します。RDS を検証するときは `terraform/main.tf` の RDS 関連ブロックを戻し、管理者パスワードを一時変数 `TF_VAR_rds_admin_password` で渡します。Rails 用の DB 接続情報、接続先証明書とマイグレーションはその段階で設定します。
+
+練習を終えたら EC2 などを `terraform destroy` で削除できます。ECR リポジトリも削除する場合は、不要になったイメージを ECR から先に削除し、`terraform -chdir=terraform plan -destroy` で対象を確認してから `terraform -chdir=terraform destroy` を実行します。
