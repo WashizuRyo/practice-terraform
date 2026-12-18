@@ -1,0 +1,32 @@
+service: rails_x
+image: practice-terraform-rails
+minimum_version: 2.12.0
+
+servers:
+  web:
+    - <%= ENV.fetch("KAMAL_EC2_HOST").inspect %>
+
+ssh:
+  user: ubuntu
+
+registry:
+  server: <%= ENV.fetch("KAMAL_ECR_REGISTRY").inspect %>
+  username: AWS
+  password:
+    - KAMAL_REGISTRY_PASSWORD
+
+builder:
+  arch: arm64
+
+proxy:
+  app_port: 3000
+  healthcheck:
+    path: /up
+  run:
+    http_port: 3000
+    bind_ips:
+      - 127.0.0.1
+
+env:
+  secret:
+    - SECRET_KEY_BASE

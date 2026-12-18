@@ -48,6 +48,7 @@ elif [[ $digest == *'(ImageNotFoundException)'* ]]; then
   trap 'find "$build_context" -depth -delete' EXIT
   git -C "$rails_dir" archive "$commit" | tar -x -C "$build_context"
   cp "$script_dir/.dockerignore" "$build_context/.dockerignore"
+  install -m 0755 "$script_dir/docker-entrypoint" "$build_context/bin/docker-entrypoint"
 
   aws ecr get-login-password --region "$region" |
     docker login --username AWS --password-stdin "$registry" >&2
