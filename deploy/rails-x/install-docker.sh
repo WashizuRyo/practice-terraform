@@ -3,7 +3,7 @@ set -euo pipefail
 
 export DEBIAN_FRONTEND=noninteractive
 
-# The t4g.nano has 512 MiB RAM. Give package installation and Rails room to start.
+# Leave room for package installation and overlapping Rails containers.
 if [[ ! -e /swapfile ]]; then
   (umask 077; fallocate -l 1G /swapfile)
   mkswap /swapfile
@@ -16,7 +16,7 @@ if ! grep -q '^/swapfile ' /etc/fstab; then
 fi
 
 apt-get -o Acquire::Retries=3 update
-apt-get install -y ca-certificates curl openssl unzip
+apt-get install -y ca-certificates curl unzip
 
 install -d -m 0755 /etc/apt/keyrings
 curl --retry 5 --retry-all-errors -fsSL https://download.docker.com/linux/ubuntu/gpg \
@@ -33,8 +33,9 @@ Signed-By: /etc/apt/keyrings/docker.asc
 SOURCES
 
 apt-get -o Acquire::Retries=3 update
-apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+apt-get install -y docker-ce docker-ce-cli containerd.io
 systemctl enable --now docker
+usermod -aG docker ubuntu
 
 if ! command -v aws >/dev/null; then
   aws_cli_dir=$(mktemp -d)

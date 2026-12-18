@@ -6,3 +6,4 @@
 *.tfplan
 *.tfvars
 *.tfvars.json
+/deploy/rails-x/.kamal/secret-key-base

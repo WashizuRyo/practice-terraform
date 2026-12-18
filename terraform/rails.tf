@@ -3,25 +3,8 @@ variable "ssh_public_key" {
   description = "Contents of the Mac's SSH public key."
 }
 
-variable "rails_image_tag" {
-  type        = string
-  description = "Tag of the Rails image already published to ECR."
-  default     = null
-
-  validation {
-    condition     = var.rails_image_tag == null || can(regex("^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$", var.rails_image_tag))
-    error_message = "Set rails_image_tag to a valid ECR image tag."
-  }
-}
-
 data "aws_ecr_repository" "rails" {
   name = "practice-terraform-rails"
-}
-
-data "aws_ecr_image" "rails" {
-  count           = var.rails_image_tag == null ? 0 : 1
-  repository_name = data.aws_ecr_repository.rails.name
-  image_tag       = var.rails_image_tag
 }
 
 resource "aws_iam_role" "rails" {
@@ -81,25 +64,13 @@ resource "aws_instance" "rails" {
   vpc_security_group_ids      = [aws_security_group.rails.id]
   key_name                    = aws_key_pair.rails.key_name
   iam_instance_profile        = aws_iam_instance_profile.rails.name
-  user_data_base64 = base64gzip(templatefile("${path.module}/../deploy/rails-x/user-data.sh.tftpl", {
-    install_docker = filebase64("${path.module}/../deploy/rails-x/install-docker.sh")
-    deploy         = filebase64("${path.module}/../deploy/rails-x/deploy.sh")
-    compose        = filebase64("${path.module}/../deploy/rails-x/compose.yml")
-    image          = var.rails_image_tag == null ? "" : "${data.aws_ecr_repository.rails.repository_url}@${data.aws_ecr_image.rails[0].image_digest}"
-  }))
+  user_data_base64            = base64gzip(file("${path.module}/../deploy/rails-x/install-docker.sh"))
 
   depends_on = [
     aws_iam_role_policy.rails_ecr_pull,
     aws_route_table_association.public,
     aws_vpc_security_group_egress_rule.rails,
   ]
-
-  lifecycle {
-    precondition {
-      condition     = var.rails_image_tag != null
-      error_message = "Push the Rails image to ECR, then set rails_image_tag before creating EC2."
-    }
-  }
 
   credit_specification {
     cpu_credits = "standard"

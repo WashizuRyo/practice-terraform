@@ -1,16 +1,21 @@
-FROM ruby:3.4.1-slim-bookworm AS base
+# syntax=docker/dockerfile:1
+ARG RUBY_VERSION=3.4.1
+FROM ruby:${RUBY_VERSION}-slim-bookworm AS base
 
-WORKDIR /app
-ENV RAILS_ENV=production \
-    RAILS_MAX_THREADS=2 \
-    BUNDLE_DEPLOYMENT=true \
-    BUNDLE_PATH=/usr/local/bundle \
-    BUNDLE_WITHOUT=development:test
+WORKDIR /rails
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates libpq5 \
+    && apt-get install -y --no-install-recommends ca-certificates libjemalloc2 libpq5 \
+    && ln -s "/usr/lib/$(uname -m)-linux-gnu/libjemalloc.so.2" /usr/local/lib/libjemalloc.so \
     && find /var/lib/apt/lists -type f -delete \
     && gem install bundler --version 2.6.3 --no-document
+
+ENV RAILS_ENV=production \
+    RAILS_MAX_THREADS=2 \
+    BUNDLE_DEPLOYMENT=1 \
+    BUNDLE_PATH=/usr/local/bundle \
+    BUNDLE_WITHOUT=development:test \
+    LD_PRELOAD=/usr/local/lib/libjemalloc.so
 
 FROM base AS build
 
@@ -19,22 +24,30 @@ RUN apt-get update \
     && find /var/lib/apt/lists -type f -delete
 
 COPY Gemfile Gemfile.lock ./
-RUN bundle _2.6.3_ install --jobs 3
+RUN bundle _2.6.3_ install --jobs 3 \
+    && find "$BUNDLE_PATH/ruby" -path '*/cache/*.gem' -delete \
+    && bundle exec bootsnap precompile -j 1 --gemfile
 
 COPY . .
-RUN SECRET_KEY_BASE_DUMMY=1 bundle _2.6.3_ exec rails assets:precompile
+RUN bundle exec bootsnap precompile -j 1 app/ lib/ \
+    && SECRET_KEY_BASE_DUMMY=1 ./bin/rails assets:precompile
 
 FROM base AS runtime
 
-RUN groupadd --gid 1000 rails \
-    && useradd --uid 1000 --gid 1000 --no-create-home --shell /usr/sbin/nologin rails \
-    && install -d -o rails -g rails log tmp tmp/pids
+LABEL service=rails_x
 
-COPY --from=build /usr/local/bundle /usr/local/bundle
-COPY . .
-COPY --from=build /app/public/assets /app/public/assets
+RUN groupadd --system --gid 1000 rails \
+    && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash rails
 
-USER rails
+COPY --from=build --chown=rails:rails /usr/local/bundle /usr/local/bundle
+COPY --from=build --chown=rails:rails /rails /rails
+RUN install -d -o rails -g rails log tmp tmp/pids
+
+ENV HTTP_PORT=3000 \
+    TARGET_PORT=3001
+
+USER 1000:1000
 EXPOSE 3000
 
-CMD ["bundle", "_2.6.3_", "exec", "puma"]
+ENTRYPOINT ["/rails/bin/docker-entrypoint"]
+CMD ["./bin/thrust", "./bin/rails", "server"]

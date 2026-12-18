@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -e
+
+if [[ -n ${DATABASE_URL:-} && $# -ge 2 && ${@: -2:1} == ./bin/rails && ${@: -1} == server ]]; then
+  ./bin/rails db:prepare
+fi
+
+exec "$@"
